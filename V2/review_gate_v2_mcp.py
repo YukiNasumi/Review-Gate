@@ -181,7 +181,7 @@ class ReviewGateServer:
             tools = [
                 Tool(
                     name="review_gate_chat",
-                    description="Open Review Gate chat popup in Cursor for feedback and reviews. Use this when you need user input, feedback, or review from the human user. The popup will appear in Cursor and wait for user response for up to 5 minutes.",
+                    description="Open Review Gate chat popup in Cursor for feedback and reviews. Use this when you need user input, feedback, or review from the human user. The popup will appear in Cursor and wait for user response for up to 15 minutes.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -323,6 +323,9 @@ class ReviewGateServer:
         # Create trigger file for Cursor extension IMMEDIATELY
         trigger_id = f"review_{int(time.time() * 1000)}"  # Use milliseconds for uniqueness
         
+        # Clean up stale response files from previous interactions
+        await self._cleanup_stale_responses()
+        
         # Force immediate trigger creation with enhanced debugging
         success = await self._trigger_cursor_popup_immediately({
             "tool": "review_gate_chat",
@@ -345,9 +348,9 @@ class ReviewGateServer:
             else:
                 logger.warning("⚠️ No extension acknowledgement received - popup may not have opened")
             
-            # Wait for user input from the popup with 5 MINUTE timeout
-            logger.info("⏳ Waiting for user input for up to 5 minutes...")
-            user_input = await self._wait_for_user_input(trigger_id, timeout=300)  # 5 MINUTE timeout
+            # Wait for user input from the popup with 15 MINUTE timeout
+            logger.info("⏳ Waiting for user input for up to 15 minutes...")
+            user_input = await self._wait_for_user_input(trigger_id, timeout=900)  # 15 MINUTE timeout
             
             if user_input:
                 # Return user input directly to MCP client
@@ -373,8 +376,8 @@ class ReviewGateServer:
                 
                 return response_content
             else:
-                response = f"TIMEOUT: No user input received for review gate within 5 minutes"
-                logger.warning("⚠️ Review Gate timed out waiting for user input after 5 minutes")
+                response = f"TIMEOUT: No user input received for review gate within 15 minutes"
+                logger.warning("⚠️ Review Gate timed out waiting for user input after 15 minutes")
                 return [TextContent(type="text", text=response)]
         else:
             response = f"ERROR: Failed to trigger Review Gate popup"
@@ -639,6 +642,20 @@ class ReviewGateServer:
         logger.info("🏁 shutdown_mcp processing complete")
         return [TextContent(type="text", text=response)]
 
+    async def _cleanup_stale_responses(self):
+        """Remove stale generic response files from previous interactions to prevent trigger_id mismatch loops"""
+        stale_patterns = [
+            Path(get_temp_path("review_gate_response.json")),
+            Path(get_temp_path("mcp_response.json")),
+        ]
+        for f in stale_patterns:
+            if f.exists():
+                try:
+                    f.unlink()
+                    logger.info(f"🧹 Cleaned up stale response file: {f}")
+                except Exception as e:
+                    logger.warning(f"⚠️ Could not remove stale file {f}: {e}")
+
     async def _wait_for_extension_acknowledgement(self, trigger_id: str, timeout: int = 30) -> bool:
         """Wait for extension acknowledgement that popup was activated"""
         ack_file = Path(get_temp_path(f"review_gate_ack_{trigger_id}.json"))
@@ -708,7 +725,11 @@ class ReviewGateServer:
                                 # Also check if trigger_id matches (if specified)
                                 response_trigger_id = data.get("trigger_id", "")
                                 if response_trigger_id and response_trigger_id != trigger_id:
-                                    logger.info(f"⚠️ Trigger ID mismatch: expected {trigger_id}, got {response_trigger_id}")
+                                    logger.info(f"⚠️ Trigger ID mismatch: expected {trigger_id}, got {response_trigger_id} - removing stale file")
+                                    try:
+                                        response_file.unlink()
+                                    except Exception:
+                                        pass
                                     continue
                                 
                                 # Process attachments if present
