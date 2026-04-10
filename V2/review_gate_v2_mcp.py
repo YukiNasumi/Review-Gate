@@ -93,11 +93,17 @@ class ReviewGateServer:
         self.shutdown_reason = ""
         self._last_attachments = []
         self._whisper_model = None
+        self.pid = os.getpid()
         
-        # Initialize Whisper model with comprehensive error handling
+        self._write_registry()
+        
+        # Whisper loads after MCP stdio handshake — synchronous load here blocks for seconds and
+        # Cursor closes the client before initialize completes ("Client closed for command").
         self._whisper_error = None
         if WHISPER_AVAILABLE:
-            self._whisper_model = self._initialize_whisper_model()
+            logger.info(
+                "🎤 Faster-Whisper will load in the background after MCP connects"
+            )
         else:
             logger.warning("⚠️ Faster-Whisper not available - speech-to-text will be disabled")
             logger.warning("💡 To enable speech features, install: pip install faster-whisper")
@@ -106,11 +112,42 @@ class ReviewGateServer:
         # Start speech trigger monitoring
         self._start_speech_monitoring()
         
-        logger.info("🚀 Review Gate 2.0 server initialized by Lakshman Turlapati for Cursor integration")
+        logger.info(f"🚀 Review Gate 2.0 server initialized (PID={self.pid}) for Cursor integration")
         # Ensure log is written immediately
         for handler in logger.handlers:
             if hasattr(handler, 'flush'):
                 handler.flush()
+
+    def _write_registry(self):
+        """Write an offer file so the Extension can claim this MCP instance via atomic rename.
+
+        The offer includes ppid (parent PID) which equals the Extension Host PID
+        that spawned us — the Extension can match on process.pid === offer.ppid.
+        """
+        offer_path = Path(get_temp_path(f"review_gate_mcp_offer_{self.pid}.json"))
+        offer_data = {
+            "pid": self.pid,
+            "ppid": os.getppid(),
+            "started_at": datetime.now().isoformat(),
+        }
+        try:
+            offer_path.write_text(json.dumps(offer_data, indent=2))
+            logger.info(
+                f"📋 MCP offer file created: {offer_path}  "
+                f"(pid={self.pid}, ppid={os.getppid()})"
+            )
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to write MCP offer file: {e}")
+
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except (OSError, ProcessLookupError):
+            return False
 
     def _initialize_whisper_model(self):
         """Initialize Whisper model with comprehensive error handling and fallbacks"""
@@ -181,7 +218,7 @@ class ReviewGateServer:
             tools = [
                 Tool(
                     name="review_gate_chat",
-                    description="Open Review Gate chat popup in Cursor for feedback and reviews. Use this when you need user input, feedback, or review from the human user. The popup will appear in Cursor and wait for user response for up to 15 minutes.",
+                    description="Open Review Gate chat popup in Cursor for feedback and reviews. Use this when you need user input, feedback, or review from the human user. The popup will appear in Cursor and wait for user response for up to 5 minutes.",
                     inputSchema={
                         "type": "object",
                         "properties": {
@@ -348,9 +385,9 @@ class ReviewGateServer:
             else:
                 logger.warning("⚠️ No extension acknowledgement received - popup may not have opened")
             
-            # Wait for user input from the popup with 15 MINUTE timeout
-            logger.info("⏳ Waiting for user input for up to 15 minutes...")
-            user_input = await self._wait_for_user_input(trigger_id, timeout=900)  # 15 MINUTE timeout
+            # Wait for user input from the popup with 40 MINUTE timeout
+            logger.info("⏳ Waiting for user input for up to 40 minutes...")
+            user_input = await self._wait_for_user_input(trigger_id, timeout=2400)  # 40 MINUTE timeout
             
             if user_input:
                 # Return user input directly to MCP client
@@ -376,8 +413,8 @@ class ReviewGateServer:
                 
                 return response_content
             else:
-                response = f"TIMEOUT: No user input received for review gate within 15 minutes"
-                logger.warning("⚠️ Review Gate timed out waiting for user input after 15 minutes")
+                response = f"TIMEOUT: No user input received for review gate within 40 minutes"
+                logger.warning("⚠️ Review Gate timed out waiting for user input after 40 minutes")
                 return [TextContent(type="text", text=response)]
         else:
             response = f"ERROR: Failed to trigger Review Gate popup"
@@ -390,12 +427,10 @@ class ReviewGateServer:
         
         logger.info(f"🔍 CHECKING for user input (timeout: {timeout}s)")
         
-        # Check all possible response file patterns
+        # Check response file patterns scoped to this MCP instance
         response_patterns = [
             os.path.join(tempfile.gettempdir(), "review_gate_response_*.json"),
-            get_temp_path("review_gate_response.json"),
             os.path.join(tempfile.gettempdir(), "mcp_response_*.json"),
-            get_temp_path("mcp_response.json")
         ]
         
         import glob
@@ -643,15 +678,15 @@ class ReviewGateServer:
         return [TextContent(type="text", text=response)]
 
     async def _cleanup_stale_responses(self):
-        """Remove stale generic response files from previous interactions to prevent trigger_id mismatch loops"""
-        stale_patterns = [
-            Path(get_temp_path("review_gate_response.json")),
-            Path(get_temp_path("mcp_response.json")),
-        ]
-        for f in stale_patterns:
-            if f.exists():
+        """Remove stale response files from previous interactions to prevent trigger_id mismatch loops"""
+        temp_dir = get_temp_path("")
+        for pattern in [
+            os.path.join(temp_dir, f"review_gate_response_{self.pid}_*.json"),
+            os.path.join(temp_dir, f"mcp_response_{self.pid}_*.json"),
+        ]:
+            for f in glob.glob(pattern):
                 try:
-                    f.unlink()
+                    Path(f).unlink()
                     logger.info(f"🧹 Cleaned up stale response file: {f}")
                 except Exception as e:
                     logger.warning(f"⚠️ Could not remove stale file {f}: {e}")
@@ -693,12 +728,10 @@ class ReviewGateServer:
         return False
 
     async def _wait_for_user_input(self, trigger_id: str, timeout: int = 120) -> Optional[str]:
-        """Wait for user input from the Cursor extension popup with frequent checks and multiple response patterns"""
+        """Wait for user input from the Cursor extension popup with frequent checks"""
         response_patterns = [
             Path(get_temp_path(f"review_gate_response_{trigger_id}.json")),
-            Path(get_temp_path("review_gate_response.json")),  # Fallback generic response
-            Path(get_temp_path(f"mcp_response_{trigger_id}.json")),  # Alternative pattern
-            Path(get_temp_path("mcp_response.json"))  # Generic MCP response
+            Path(get_temp_path(f"mcp_response_{trigger_id}.json")),
         ]
         
         logger.info(f"👁️ Monitoring for response files: {[str(p) for p in response_patterns]}")
@@ -725,7 +758,7 @@ class ReviewGateServer:
                                 # Also check if trigger_id matches (if specified)
                                 response_trigger_id = data.get("trigger_id", "")
                                 if response_trigger_id and response_trigger_id != trigger_id:
-                                    logger.info(f"⚠️ Trigger ID mismatch: expected {trigger_id}, got {response_trigger_id} - removing stale file")
+                                    logger.info(f"⚠️ Trigger ID mismatch: expected {trigger_id}, got {response_trigger_id} — removing stale file")
                                     try:
                                         response_file.unlink()
                                     except Exception:
@@ -787,7 +820,7 @@ class ReviewGateServer:
             # Add delay before creating trigger to ensure readiness
             await asyncio.sleep(0.1)  # Wait 100ms before trigger creation
             
-            trigger_file = Path(get_temp_path("review_gate_trigger.json"))
+            trigger_file = Path(get_temp_path(f"review_gate_trigger_{self.pid}.json"))
             
             trigger_data = {
                 "timestamp": datetime.now().isoformat(),
@@ -875,14 +908,14 @@ class ReviewGateServer:
     async def _create_backup_triggers(self, data: dict):
         """Create backup trigger files for better reliability"""
         try:
-            # Create multiple backup trigger files
             for i in range(3):
-                backup_trigger = Path(get_temp_path(f"review_gate_trigger_{i}.json"))
+                backup_trigger = Path(get_temp_path(f"review_gate_trigger_{self.pid}_{i}.json"))
                 backup_data = {
                     "backup_id": i,
                     "timestamp": datetime.now().isoformat(),
                     "system": "review-gate-v2",
                     "data": data,
+                    "pid": self.pid,
                     "mcp_integration": True,
                     "immediate_activation": True
                 }
@@ -909,6 +942,9 @@ class ReviewGateServer:
                     self.server.create_initialization_options()
                 )
             )
+
+            if WHISPER_AVAILABLE:
+                asyncio.create_task(self._background_load_whisper())
             
             # Create shutdown monitor task
             shutdown_task = asyncio.create_task(self._monitor_shutdown())
@@ -971,10 +1007,10 @@ class ReviewGateServer:
         # Clean up any temporary files
         try:
             temp_files = [
-                get_temp_path("review_gate_trigger.json"),
-                get_temp_path("review_gate_trigger_0.json"),
-                get_temp_path("review_gate_trigger_1.json"), 
-                get_temp_path("review_gate_trigger_2.json")
+                get_temp_path(f"review_gate_trigger_{self.pid}.json"),
+                get_temp_path(f"review_gate_trigger_{self.pid}_0.json"),
+                get_temp_path(f"review_gate_trigger_{self.pid}_1.json"),
+                get_temp_path(f"review_gate_trigger_{self.pid}_2.json"),
             ]
             for temp_file in temp_files:
                 if Path(temp_file).exists():
@@ -999,6 +1035,17 @@ class ReviewGateServer:
         except Exception as e:
             logger.warning(f"⚠️ Cleanup warning: {e}")
         
+        # Remove offer / claimed pairing files
+        for pattern_name in [f"review_gate_mcp_offer_{self.pid}.json",
+                             f"review_gate_mcp_claimed_{self.pid}.json"]:
+            try:
+                p = Path(get_temp_path(pattern_name))
+                if p.exists():
+                    p.unlink()
+                    logger.info(f"📋 Removed pairing file: {p.name}")
+            except Exception as e:
+                logger.warning(f"⚠️ Pairing file cleanup error: {e}")
+
         logger.info("✅ Cleanup completed - shutdown ready")
         return True
 
@@ -1102,6 +1149,21 @@ class ReviewGateServer:
         except Exception as e:
             logger.error(f"❌ Failed to start speech monitoring thread: {e}")
             self._speech_monitoring_active = False
+
+    async def _background_load_whisper(self):
+        """Load Whisper off the event loop thread so MCP initialize can finish first."""
+        if not WHISPER_AVAILABLE:
+            return
+        try:
+            self._whisper_error = "Whisper model is still loading"
+            model = await asyncio.to_thread(self._initialize_whisper_model)
+            self._whisper_model = model
+            if model is not None:
+                self._whisper_error = None
+        except Exception as e:
+            logger.error(f"❌ Background Whisper load failed: {e}")
+            self._whisper_error = str(e)
+            self._whisper_model = None
 
     def _process_speech_request(self, trigger_data):
         """Process speech-to-text request"""

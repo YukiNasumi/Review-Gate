@@ -21,6 +21,62 @@ let mcpStatus = false;
 let statusCheckInterval = null;
 let currentTriggerData = null;
 let currentRecording = null;
+let matchedMcpPid = null;
+
+function discoverMatchedMcpPid() {
+    const tmpDir = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+    const myPid = process.pid; // Extension Host PID — equals MCP's os.getppid()
+    try {
+        // 1. Check if we already have a claimed file whose MCP is still alive
+        const claimedFiles = fs.readdirSync(tmpDir)
+            .filter(f => f.startsWith('review_gate_mcp_claimed_') && f.endsWith('.json'));
+        for (const f of claimedFiles) {
+            try {
+                const data = JSON.parse(fs.readFileSync(path.join(tmpDir, f), 'utf8'));
+                if (data.ppid === myPid && isPidAlive(data.pid)) {
+                    console.log(`Re-using previously claimed MCP PID ${data.pid} (ppid match)`);
+                    return data.pid;
+                }
+            } catch (_) {}
+        }
+
+        // 2. Scan offer files — match by ppid (deterministic, no guessing)
+        const offerFiles = fs.readdirSync(tmpDir)
+            .filter(f => f.startsWith('review_gate_mcp_offer_') && f.endsWith('.json'));
+        for (const f of offerFiles) {
+            const offerPath = path.join(tmpDir, f);
+            try {
+                const data = JSON.parse(fs.readFileSync(offerPath, 'utf8'));
+                if (!data.pid || !isPidAlive(data.pid)) {
+                    try { fs.unlinkSync(offerPath); } catch (_) {}
+                    continue;
+                }
+                if (data.ppid === myPid) {
+                    const claimedPath = path.join(tmpDir, `review_gate_mcp_claimed_${data.pid}.json`);
+                    fs.renameSync(offerPath, claimedPath);
+                    console.log(`Claimed MCP PID ${data.pid} via ppid match (ppid=${myPid})`);
+                    return data.pid;
+                }
+            } catch (e) {
+                console.log(`Could not process offer ${f}: ${e.message}`);
+            }
+        }
+
+        return null;
+    } catch (e) {
+        console.log(`discoverMatchedMcpPid error: ${e.message}`);
+        return null;
+    }
+}
+
+function isPidAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
 
 function activate(context) {
     console.log('Review Gate V2 extension is now active in Cursor for MCP integration!');
@@ -31,6 +87,9 @@ function activate(context) {
     
     // Silent activation - only log to console, not output channel
     console.log('Review Gate V2 extension activated for Cursor MCP integration by Lakshman Turlapati');
+
+    matchedMcpPid = discoverMatchedMcpPid();
+    console.log(`Matched MCP PID on activation: ${matchedMcpPid}`);
 
     // Register command to open Review Gate manually
     let disposable = vscode.commands.registerCommand('reviewGate.openChat', () => {
@@ -78,12 +137,9 @@ function logUserInput(inputText, eventType = 'MESSAGE', triggerId = null, attach
         
         // Write response file for MCP server integration if we have a trigger ID
         if (triggerId && eventType === 'MCP_RESPONSE') {
-            // Write multiple response file patterns for better compatibility
             const responsePatterns = [
                 getTempPath(`review_gate_response_${triggerId}.json`),
-                getTempPath('review_gate_response.json'),  // Fallback generic response
-                getTempPath(`mcp_response_${triggerId}.json`),  // Alternative pattern
-                getTempPath('mcp_response.json')  // Generic MCP response
+                getTempPath(`mcp_response_${triggerId}.json`),
             ];
             
             const responseData = {
@@ -177,31 +233,39 @@ function updateChatPanelStatus() {
 }
 
 function startReviewGateIntegration(context) {
-    // Silent integration start
-    
-    // Watch for Review Gate trigger file
-    const triggerFilePath = getTempPath('review_gate_trigger.json');
-    
-    // Check for existing trigger file first
-    checkTriggerFile(context, triggerFilePath);
-    
-    // Use a more robust polling approach instead of fs.watchFile
-    // fs.watchFile can miss rapid file creation/deletion cycles
+    let rediscoverCounter = 0;
     const pollInterval = setInterval(() => {
-        // Check main trigger file
-        checkTriggerFile(context, triggerFilePath);
-        
-        // Check backup trigger files
-        for (let i = 0; i < 3; i++) {
-            const backupTriggerPath = getTempPath(`review_gate_trigger_${i}.json`);
-            checkTriggerFile(context, backupTriggerPath);
+        // If we have a PID, verify it's still alive every ~5 seconds (20 cycles × 250ms)
+        if (matchedMcpPid) {
+            rediscoverCounter++;
+            if (rediscoverCounter >= 20) {
+                rediscoverCounter = 0;
+                if (!isPidAlive(matchedMcpPid)) {
+                    console.log(`MCP PID ${matchedMcpPid} is dead, releasing claim`);
+                    // Clean up the stale claimed file
+                    try {
+                        const stale = getTempPath(`review_gate_mcp_claimed_${matchedMcpPid}.json`);
+                        if (fs.existsSync(stale)) fs.unlinkSync(stale);
+                    } catch (_) {}
+                    matchedMcpPid = null;
+                }
+            }
         }
-    }, 250); // Check every 250ms for better performance
+
+        if (!matchedMcpPid) {
+            matchedMcpPid = discoverMatchedMcpPid();
+        }
+
+        if (matchedMcpPid) {
+            checkTriggerFile(context, getTempPath(`review_gate_trigger_${matchedMcpPid}.json`));
+            for (let i = 0; i < 3; i++) {
+                checkTriggerFile(context, getTempPath(`review_gate_trigger_${matchedMcpPid}_${i}.json`));
+            }
+        }
+    }, 250);
     
-    // Store the interval for cleanup
     reviewGateWatcher = pollInterval;
     
-    // Add to context subscriptions for proper cleanup
     context.subscriptions.push({
         dispose: () => {
             if (pollInterval) {
@@ -212,10 +276,11 @@ function startReviewGateIntegration(context) {
     
     // Immediate check on startup
     setTimeout(() => {
-        checkTriggerFile(context, triggerFilePath);
+        if (matchedMcpPid) {
+            checkTriggerFile(context, getTempPath(`review_gate_trigger_${matchedMcpPid}.json`));
+        }
     }, 100);
     
-    // Show notification that we're ready
     vscode.window.showInformationMessage('Review Gate V2 MCP integration ready! Extension is monitoring for Cursor Agent tool calls...');
 }
 
@@ -225,7 +290,6 @@ function checkTriggerFile(context, filePath) {
             const data = fs.readFileSync(filePath, 'utf8');
             const triggerData = JSON.parse(data);
             
-            // Check if this is for Cursor and Review Gate
             if (triggerData.editor && triggerData.editor !== 'cursor') {
                 return;
             }
@@ -233,25 +297,27 @@ function checkTriggerFile(context, filePath) {
             if (triggerData.system && triggerData.system !== 'review-gate-v2') {
                 return;
             }
+
+            // If the trigger has a PID, update our matched PID for future polls
+            if (triggerData.pid && !matchedMcpPid) {
+                matchedMcpPid = triggerData.pid;
+                console.log(`Discovered MCP PID from trigger: ${matchedMcpPid}`);
+            }
             
-            // Only log essential trigger info
-            console.log(`Review Gate triggered: ${triggerData.data.tool}`);
+            console.log(`Review Gate triggered: ${triggerData.data.tool} (MCP PID: ${triggerData.pid || 'unknown'})`);
             
-            // Store current trigger data for response handling
             currentTriggerData = triggerData.data;
             
             handleReviewGateToolCall(context, triggerData.data);
             
-            // Clean up trigger file immediately
             try {
                 fs.unlinkSync(filePath);
             } catch (cleanupError) {
-                // Silent cleanup error - only console log
                 console.log(`Could not clean trigger file: ${cleanupError.message}`);
             }
         }
     } catch (error) {
-        if (error.code !== 'ENOENT') { // Don't log file not found errors
+        if (error.code !== 'ENOENT') {
             console.log(`Error reading trigger file: ${error.message}`);
         }
     }
